@@ -5,3 +5,11 @@
 !proxy.js
 !test.js
 !start.cmd
+!dashboard.html
+!app.js
+!stop.cmd
+!repair.cmd
+!hdt.ps1
+!launch.ps1
+!dashboard.test.js
+!restore.cmd

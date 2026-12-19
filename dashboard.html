@@ -1,0 +1,450 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>HDT 中间代理 · 实时看板</title>
+<style>
+/* ---------- 基础 ---------- */
+:root{--bg:#0a0e13;--card:#111823;--line:#1f2a37;--fg:#e6edf3;--dim:#8b98a8;
+      --g:#22c55e;--y:#f59e0b;--r:#ef4444;--b:#3b82f6}
+*{box-sizing:border-box}
+html,body{height:100%;margin:0}
+body{background:var(--bg);color:var(--fg);overflow:hidden;display:flex;flex-direction:column;gap:8px;
+     padding:10px 14px;font:13px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei","PingFang SC",Roboto,Helvetica,Arial,sans-serif}
+
+/* ---------- 顶部状态条（最大一行） ---------- */
+.bar{display:flex;align-items:center;gap:12px;min-height:58px;padding:6px 14px;border-radius:12px;
+     background:#0f1620;border:1px solid var(--line);border-left:6px solid #475569}
+.bar.s-on{border-left-color:var(--g);background:linear-gradient(90deg,rgba(34,197,94,.15),#0f1620 46%)}
+.bar.s-deg{border-left-color:var(--y);background:linear-gradient(90deg,rgba(245,158,11,.15),#0f1620 46%)}
+.bar.s-off{border-left-color:var(--r);background:linear-gradient(90deg,rgba(239,68,68,.15),#0f1620 46%)}
+.bar.s-idle{border-left-color:#38bdf8;background:linear-gradient(90deg,rgba(56,189,248,.13),#0f1620 46%)}
+.dot{flex:0 0 auto;width:15px;height:15px;border-radius:50%;background:#475569}
+.s-on .dot{background:var(--g);animation:pl 1.7s ease-out infinite}
+.s-deg .dot{background:var(--y);box-shadow:0 0 0 4px rgba(245,158,11,.2)}
+.s-off .dot{background:var(--r);box-shadow:0 0 0 4px rgba(239,68,68,.18)}
+.s-idle .dot{background:#38bdf8;box-shadow:0 0 0 4px rgba(56,189,248,.2)}
+@keyframes pl{0%{box-shadow:0 0 0 0 rgba(34,197,94,.5)}70%{box-shadow:0 0 0 11px rgba(34,197,94,0)}100%{box-shadow:0 0 0 0 rgba(34,197,94,0)}}
+.big{font-size:25px;font-weight:700;letter-spacing:.5px;white-space:nowrap;color:#cbd5e1}
+.s-on .big{color:#4ade80}.s-deg .big{color:#fbbf24}.s-off .big{color:#f87171}.s-idle .big{color:#7dd3fc}
+.sub{color:var(--dim);font-size:13px;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.sp{flex:1 1 auto}
+.meta{flex:0 0 auto;color:#64748b;font-size:12px;text-align:right;white-space:nowrap}
+
+/* ---------- 四张卡片 ---------- */
+.cards{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:7px 11px;min-width:0}
+.card h3{margin:0 0 3px;font-size:11.5px;font-weight:600;color:#7d8b9c;letter-spacing:.5px}
+.row{display:flex;align-items:baseline;justify-content:space-between;gap:8px;font-size:12.5px;line-height:1.6}
+.row .k{flex:0 0 auto;color:var(--dim)}
+.row .v{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;text-align:right;font-weight:600}
+.mini{display:inline-block;width:8px;height:8px;border-radius:50%;background:#475569;margin-right:5px;vertical-align:1px}
+.mini.g{background:var(--g)}.mini.y{background:var(--y)}.mini.r{background:var(--r)}
+.g{color:#4ade80}.y{color:#fbbf24}.r{color:#f87171}.b{color:#60a5fa}.d{color:#94a3b8}
+/* 出口池行 */
+.prow{display:flex;align-items:center;gap:8px;font-size:12.5px;padding:1px 0;border-top:1px dashed #1b2531}
+.prow:first-of-type{border-top:0}
+.prow .id{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
+          font-family:ui-monospace,Consolas,"Courier New",monospace;color:#cbd5e1}
+.prow.on .id{color:#93c5fd;font-weight:700}
+.prow .pst{flex:0 0 auto;font-weight:600}
+.prow .cnt{flex:0 0 auto;font-family:ui-monospace,Consolas,monospace;font-size:11.5px;color:#7f8ea3}
+
+/* ---------- 按钮行 ---------- */
+.actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+button{font-family:inherit;font-size:13px;color:var(--fg);background:#1b2635;border:1px solid #2b3a4d;
+       border-radius:9px;padding:5px 15px;cursor:pointer}
+button:hover:not(:disabled){background:#233246;border-color:#3b4d66}
+button:disabled{opacity:.45;cursor:default}
+.msg{font-size:12px;color:var(--dim);min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.msg.ok{color:#4ade80}.msg.bad{color:#f87171}.msg.warn{color:#fbbf24}
+
+/* ---------- 事件流水 ---------- */
+.tbl{flex:1 1 auto;min-height:0;overflow:auto;border:1px solid var(--line);border-radius:12px;background:#0e141c}
+table{width:100%;border-collapse:collapse;table-layout:fixed}
+th{position:sticky;top:0;z-index:1;background:#131c27;color:#7d8b9c;font-size:11.5px;font-weight:600;
+   text-align:left;padding:5px 10px;border-bottom:1px solid var(--line);white-space:nowrap}
+td{padding:3px 10px;border-top:1px solid #161f2a;font-size:12.5px;white-space:nowrap;
+   overflow:hidden;text-overflow:ellipsis;vertical-align:middle}
+tbody tr:hover td{background:#121b25}
+.mono{font-family:ui-monospace,Consolas,"Courier New",monospace;color:#9fb0c3;font-size:12px}
+.tag{display:inline-block;padding:0 7px;border-radius:6px;font-size:11.5px;line-height:18px;border:1px solid transparent}
+.k-req{background:rgba(59,130,246,.14);color:#93c5fd;border-color:rgba(59,130,246,.32)}
+.k-rot{background:rgba(168,85,247,.14);color:#d8b4fe;border-color:rgba(168,85,247,.32)}
+.k-egr{background:rgba(245,158,11,.14);color:#fcd34d;border-color:rgba(245,158,11,.32)}
+.k-quo{background:rgba(20,184,166,.14);color:#5eead4;border-color:rgba(20,184,166,.32)}
+.k-oth{background:rgba(148,163,184,.13);color:#cbd5e1;border-color:rgba(148,163,184,.3)}
+.st{font-weight:600;font-family:ui-monospace,Consolas,monospace}
+.st-ok{color:#4ade80}.st-blue{color:#60a5fa}.st-bad{color:#f87171}.st-d{color:#94a3b8}
+.empty{color:var(--dim);text-align:center;padding:16px}
+@media (max-width:980px){.cards{grid-template-columns:repeat(2,minmax(0,1fr))}}
+</style>
+<style>@media(max-width:650px){.cards{grid-template-columns:1fr}.bar,.actions{flex-wrap:wrap}body{overflow:auto;height:auto}.tbl{min-height:260px;overflow:auto}table{min-width:540px}}</style>
+</head>
+<body>
+
+<!-- 1. 顶部状态条 -->
+<header id="bar" class="bar s-off">
+  <span class="dot" id="dot"></span>
+  <span class="big" id="bigTxt">正在连接…</span>
+  <span class="sub" id="subTxt">等待首次响应</span>
+  <span class="sp"></span>
+  <span class="meta" id="metaTxt"></span>
+</header>
+
+<!-- 2. 四张卡片 -->
+<section class="cards">
+  <div class="card"><h3>HDT 连接</h3><div id="c1"></div></div>
+  <div class="card"><h3>Clash</h3><div id="c2"></div></div>
+  <div class="card"><h3>出口池</h3><div id="c3"></div></div>
+  <div class="card"><h3>流量与认证</h3><div id="c4"></div></div>
+</section>
+
+<!-- 3. 按钮 -->
+<section class="actions">
+  <button id="bMode" type="button">切换出口</button><button id="bRot" title="更改 Clash 策略组会影响同组应用" type="button">换节点</button>
+  <button id="bCool" type="button">清空统计</button>
+  <button id="bTest" type="button">自测</button>
+  <span class="msg" id="actMsg"></span>
+</section>
+
+<!-- 4. 事件流水 -->
+<section class="tbl">
+  <table>
+    <colgroup><col style="width:80px"><col style="width:86px"><col><col style="width:84px"><col style="width:96px"></colgroup>
+    <thead><tr><th>时间</th><th>类型</th><th>内容</th><th>耗时</th><th>结果</th></tr></thead>
+    <tbody id="evBody"></tbody>
+  </table>
+</section>
+
+<script>
+(function () {
+  'use strict';
+
+  var BASE = location.origin;
+  var STALE_MS = 90000;    // 90 秒无 HDT 请求即视为“未生效”
+  var TICK_MS  = 1500;     // 刷新间隔
+  var GET_TO   = 1500;     // 单次 GET 超时
+  var POST_TO  = 20000;    // POST（自测最慢）超时
+
+  /* 全局只读状态；err 非空即视为内核不可达 */
+  var S = { status: null, events: [], err: null, skew: 0, busy: false, lastOkAt: 0 };
+
+  /* ===== 小工具 ===== */
+  function $(id) { return document.getElementById(id); }
+  function el(tag, cls, text) {
+    var n = document.createElement(tag);
+    if (cls) n.className = cls;
+    if (text != null) n.textContent = String(text);   // 统一走 textContent，天然转义
+    return n;
+  }
+  function clear(n) { while (n && n.firstChild) n.removeChild(n.firstChild); }
+  function num(v) { return (typeof v === 'number' && isFinite(v)) ? v : null; }
+  function pad2(n) { return n < 10 ? '0' + n : '' + n; }
+
+  /* 把毫秒/秒/ISO 字符串统一成毫秒时间戳；非法值返回 null */
+  function toMs(v) {
+    if (v == null || v === '') return null;
+    if (typeof v === 'number') {
+      if (!isFinite(v) || v <= 0) return null;
+      if (v >= 1e11) return v;           // 已是毫秒（2026 年约 1.79e12）
+      if (v >= 1e8) return v * 1000;     // 秒级时间戳（如 token.exp）→ 毫秒
+      return null;
+    }
+    var t = Date.parse(v);
+    return isNaN(t) ? null : t;
+  }
+
+  /* 客户端时钟对齐内核时钟，避免本机时间偏差让“3 秒前”失真 */
+  function clientNow() { return Date.now() + (S.skew || 0); }
+
+  function fmtRel(ts) {
+    var t = toMs(ts);
+    if (t == null) return '—';
+    var d = clientNow() - t;
+    if (d < 0) d = 0;
+    var s = d / 1000;
+    if (s < 1.5) return '刚刚';
+    if (s < 60) return Math.round(s) + ' 秒前';
+    if (s < 3600) return Math.floor(s / 60) + ' 分钟前';
+    if (s < 86400) return Math.floor(s / 3600) + ' 小时前';
+    return Math.floor(s / 86400) + ' 天前';
+  }
+  function fmtDur(ms) {
+    if (ms == null) return '未知';
+    var s = Math.max(0, Math.round(ms / 1000));
+    if (s < 60) return s + ' 秒';
+    var m = Math.floor(s / 60), ss = s % 60;
+    if (m < 60) return m + ' 分 ' + pad2(ss) + ' 秒';
+    return Math.floor(m / 60) + ' 时 ' + pad2(m % 60) + ' 分';
+  }
+  function fmtClock(ms) {
+    var d = new Date(ms);
+    if (isNaN(d.getTime())) return '—';
+    return pad2(d.getHours()) + ':' + pad2(d.getMinutes()) + ':' + pad2(d.getSeconds());
+  }
+  function fmtUp(sec) {
+    var n = num(sec);
+    if (n == null) return '—';
+    n = Math.max(0, Math.round(n));
+    var h = Math.floor(n / 3600), m = Math.floor((n % 3600) / 60), s = n % 60;
+    if (h > 0) return h + ' 时 ' + m + ' 分';
+    if (m > 0) return m + ' 分 ' + pad2(s) + ' 秒';
+    return s + ' 秒';
+  }
+  /* 相对时间的颜色：>90 秒红，>45 秒黄，其余绿 */
+  function ageCls(ts) {
+    var t = toMs(ts);
+    if (t == null) return 'r';
+    var d = clientNow() - t;
+    if (d > STALE_MS) return 'r';
+    if (d > 45000) return 'y';
+    return 'g';
+  }
+  /* 一行 KV；value 可以是字符串，也可以是节点 */
+  function kv(parent, label, value, cls, title) {
+    var row = el('div', 'row');
+    row.appendChild(el('span', 'k', label));
+    var v = el('span', 'v' + (cls ? ' ' + cls : ''));
+    if (value && value.nodeType === 1) v.appendChild(value);
+    else v.textContent = (value == null || value === '') ? '—' : String(value);
+    if (title) v.title = title;
+    row.appendChild(v);
+    parent.appendChild(row);
+    return v;
+  }
+  /* 带彩色圆点的文字 */
+  function dotText(text, cls) {
+    var box = el('span');
+    box.appendChild(el('span', 'mini ' + (cls || '')));
+    box.appendChild(document.createTextNode(text));
+    return box;
+  }
+
+  function decide(){
+    const s=S.status;
+    if (!s) return {cls:'s-off',txt:S.err?'内核未运行':'正在连接',sub:'每 1.5 秒自动刷新'};
+    const failed=s.failedAt && s.failedAt>s.last && Date.now()-s.failedAt<90000;
+    const live=s.active || (s.last && Date.now()-s.last<90000);
+    return {cls:failed?'s-deg':live?'s-on':'s-idle',txt:failed?'连接失败':live?'隧道已连接':'等待连接',
+      sub:failed?'检查网络或切换出口':live?'已建立 HSReplay 连接 · 不代表账号授权':'请检查 HDT 代理设置，或点击自测',
+      meta:'运行 '+fmtUp(s.uptime)+' · v2.0.0'};
+  }
+  function renderBar() {
+    var r = decide();
+    var bar = $('bar');
+    bar.className = 'bar ' + r.cls;
+    $('bigTxt').textContent = r.txt;
+    var sub = $('subTxt');
+    sub.textContent = r.sub;
+    sub.title = r.sub;
+    $('metaTxt').textContent = r.meta || '';
+  }
+
+  /* ===== 四张卡片 ===== */
+  function renderCards(){
+    const s=S.status||{}, cards=['c1','c2','c3','c4'].map($);
+    cards.forEach(clear);
+    const [a,b,c,d]=cards;
+    kv(a,'HDT 进程',s.hdt==null?'未知':s.hdt?'运行中':'未检测到');
+    kv(a,'代理端口',s.port);
+    kv(a,'最近连接',s.last?fmtRel(s.last):'—');
+    kv(a,'当前隧道',s.active);
+    kv(b,'本机 HTTP 端口',s.clashPort);
+    kv(b,'端口状态',!S.status?'—':s.reachable?'可连接':'未连接',s.reachable?'g':'d');
+    kv(b,'控制接口',s.group?'已配置':'未配置');
+    kv(b,'节点切换次数',s.rotations);
+    kv(c,'当前出口',s.route);
+    kv(c,'上次自测',s.probe||'尚未测试');
+    kv(c,'建立成功',s.ok);
+    kv(c,'连接失败',s.fail);
+    kv(d,'上传',size(s.sent));
+    kv(d,'下载',size(s.received));
+    kv(d,'TLS','端到端加密');
+    kv(d,'登录与令牌','客户端管理');
+    $('bRot').disabled=!s.group;
+    $('bMode').textContent=s.route==='直连'?'使用 Clash':'切回直连';
+  }
+  function size(n){return n==null?'—':n<1024?n+' B':n<1048576?(n/1024).toFixed(1)+' KB':(n/1048576).toFixed(2)+' MB'}
+
+  /* ===== 事件流水（最近 20 条，新的在上）===== */
+  var KIND = {
+    request: ['请求', 'k-req'],
+    rotate:  ['换节点', 'k-rot'],
+    egress:  ['出口', 'k-egr'],
+    quota:   ['额度', 'k-quo'],
+    selftest:['自测', 'k-oth']
+  };
+  function evContent(e) {
+    if (e.kind === 'rotate') {
+      var base = e.note || '切换节点';
+      if (e.to) base += '（' + (e.from || '?') + ' → ' + e.to + '）';
+      return base;
+    }
+    if (e.path) return e.path + (e.note ? ' · ' + e.note : '') + (e.egress ? ' · ' + e.egress : '');
+    return e.note || '—';
+  }
+  function statusCls(code) {
+    if (code == null) return 'st-d';
+    if (code >= 400) return 'st-bad';
+    if (code >= 300) return 'st-blue';
+    if (code >= 200) return 'st-ok';
+    return 'st-d';
+  }
+  function renderEvents() {
+    var body = $('evBody'); clear(body);
+    var all = Array.isArray(S.events) ? S.events : [];
+    var list = all.slice(-20).reverse();     // 数组里新的在后 → 倒序显示
+    if (!list.length) {
+      var tr0 = el('tr'), td0 = el('td', 'empty', S.err ? '内核未运行，暂无事件' : '暂无事件');
+      td0.colSpan = 5; tr0.appendChild(td0); body.appendChild(tr0);
+      return;
+    }
+    for (var i = 0; i < list.length; i++) {
+      var e = list[i] || {};
+      var tr = el('tr');
+
+      var t = toMs(e.t);
+      var tdT = el('td', 'mono', t == null ? '—' : fmtClock(t));
+      if (t != null) tdT.title = new Date(t).toLocaleString();
+      tr.appendChild(tdT);
+
+      var kindDef = KIND[e.kind] || [e.kind ? String(e.kind) : '其他', 'k-oth'];
+      var tdK = el('td');
+      tdK.appendChild(el('span', 'tag ' + kindDef[1], kindDef[0]));
+      tr.appendChild(tdK);
+
+      var content = evContent(e);
+      var tdC = el('td', '', content);
+      tdC.title = content;
+      tr.appendChild(tdC);
+
+      tr.appendChild(el('td', 'mono', num(e.ms) == null ? '—' : e.ms + ' ms'));
+
+      var tdR = el('td');
+      if (e.status != null) tdR.appendChild(el('span', 'st ' + statusCls(e.status), String(e.status)));
+      else if (e.kind === 'selftest') tdR.appendChild(el('span', 'st st-blue', '完成'));
+      else if (e.kind === 'request') tdR.appendChild(el('span', 'st st-d', '—'));
+      else tdR.appendChild(el('span', 'st st-d', '—'));
+      tr.appendChild(tdR);
+
+      body.appendChild(tr);
+    }
+  }
+
+  function render() {
+    try { renderBar(); } catch (err) { /* 渲染异常也不能让页面白屏 */ }
+    try { renderCards(); } catch (err) { }
+    try { renderEvents(); } catch (err) { }
+  }
+
+  /* ===== 拉数据 ===== */
+  function getJSON(path, timeout) {
+    return new Promise(function (resolve, reject) {
+      var ac = (typeof AbortController === 'function') ? new AbortController() : null;
+      var timer = ac ? setTimeout(function () { try { ac.abort(); } catch (e) { } }, timeout || GET_TO) : null;
+      fetch(BASE + path, { cache: 'no-store', signal: ac ? ac.signal : undefined })
+        .then(function (r) {
+          if (!r.ok) throw new Error('HTTP ' + r.status);
+          return r.json();
+        })
+        .then(function (j) { if (timer) clearTimeout(timer); resolve(j); },
+              function (e) { if (timer) clearTimeout(timer); reject(e); });
+    });
+  }
+
+  function refresh() {
+    if (document.hidden || S.busy) return;   // 页面不可见时暂停刷新
+    S.busy = true;
+    getJSON('/status').then(function (s) {
+      S.status = s && typeof s === 'object' ? s : null;
+      S.err = null;
+      S.lastOkAt = Date.now();
+      var n = num(s && s.now);                  // 时钟对齐
+      if (n != null) S.skew = n - Date.now();
+    }, function (e) {
+      S.err = e || new Error('网络错误');
+      S.status = null;                          // 内核不可达：状态条显示“内核未运行”，卡片回到占位
+    }).then(function () {
+      return getJSON('/events').then(function (ev) {
+        if (Array.isArray(ev)) S.events = ev;
+      }, function () { /* 事件拉取失败就保留上一次的数据 */ });
+    }).then(function () {
+      S.busy = false;
+      render();
+    }, function () {
+      S.busy = false;
+      render();
+    });
+  }
+
+  /* ===== 三个动作按钮 ===== */
+  function summarize(j, raw) {
+    if (!j || typeof j !== 'object') {
+      var t = String(raw == null ? '' : raw).replace(/\s+/g, ' ').trim();
+      return t ? (t.length > 90 ? t.slice(0, 90) + '…' : t) : '已返回';
+    }
+    var parts = [];
+    if (j.ok === false) parts.push('失败' + (j.error ? ':' + j.error : ''));
+    else if (j.ok === true) parts.push('OK');
+    ['node', 'egress', 'clash', 'rotations', 'ms', 'error', 'message', 'note'].forEach(function (k) {
+      var v = j[k];
+      if (v == null || typeof v === 'object') return;
+      parts.push(k + '=' + v);
+    });
+    if (j.egress && typeof j.egress === 'object') {
+      parts.push('出口: ' + Object.keys(j.egress).map(function (id) { return id + '→' + j.egress[id]; }).join(', '));
+    }
+    return parts.length ? parts.join(' ') : '已返回';
+  }
+
+  function post(path, label, btn) {
+    var msg = $('actMsg');
+    msg.className = 'msg';
+    msg.textContent = label + ' 请求中…';
+    if (btn) btn.disabled = true;
+    var t0 = Date.now();
+    var done = function (cls, text) {
+      msg.className = 'msg ' + cls;
+      msg.textContent = text;
+      msg.title = text;
+      if (btn) btn.disabled = false;
+    };
+
+    var ac = (typeof AbortController === 'function') ? new AbortController() : null;
+    var timer = ac ? setTimeout(function () { try { ac.abort(); } catch (e) { } }, POST_TO) : null;
+
+    fetch(BASE + path, { method: 'POST', cache: 'no-store', signal: ac ? ac.signal : undefined })
+      .then(function (r) { return r.text().then(function (txt) { return { ok: r.ok, code: r.status, txt: txt }; }); })
+      .then(function (o) {
+        if (timer) clearTimeout(timer);
+        var j = null;
+        try { j = JSON.parse(o.txt); } catch (e) { j = null; }
+        var good = o.ok && (!j || j.ok !== false);
+        done(good ? 'ok' : 'bad',
+             label + ' · ' + (o.ok ? '' : ('HTTP ' + o.code + ' ')) + summarize(j, o.txt) + ' · ' + (Date.now() - t0) + 'ms');
+        setTimeout(refresh, 400);
+      }, function (e) {
+        if (timer) clearTimeout(timer);
+        done('bad', label+' 失败，请检查服务状态');
+      });
+  }
+
+  $('bRot').addEventListener('click', function () { if(confirm('切换 Clash 策略组节点会影响使用该组的其他应用，继续吗？')) post('/rotate', '换节点', this); });
+  document.getElementById("bMode").onclick=function(){post('/mode','切换出口',this)};
+  document.getElementById("bCool").onclick=function(){post('/clear','清空统计',this)};
+  $('bTest').addEventListener('click', function () { post('/selftest', '自测', this); });
+
+  /* ===== 定时刷新 + 可见性 ===== */
+  document.addEventListener('visibilitychange', function () { if (!document.hidden) refresh(); });
+  setInterval(function () { if (!document.hidden) refresh(); }, TICK_MS);
+
+  render();   // 先画骨架（全 “—”），避免首帧空白
+  refresh();
+})();
+</script>
+</body>
+</html>
+
