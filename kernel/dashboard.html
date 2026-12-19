@@ -81,7 +81,6 @@ tbody tr:hover td{background:#121b25}
 .empty{color:var(--dim);text-align:center;padding:16px}
 @media (max-width:980px){.cards{grid-template-columns:repeat(2,minmax(0,1fr))}}
 </style>
-<style>@media(max-width:650px){.cards{grid-template-columns:1fr}.bar,.actions{flex-wrap:wrap}body{overflow:auto;height:auto}.tbl{min-height:260px;overflow:auto}table{min-width:540px}}</style>
 </head>
 <body>
 
@@ -99,13 +98,13 @@ tbody tr:hover td{background:#121b25}
   <div class="card"><h3>HDT 连接</h3><div id="c1"></div></div>
   <div class="card"><h3>Clash</h3><div id="c2"></div></div>
   <div class="card"><h3>出口池</h3><div id="c3"></div></div>
-  <div class="card"><h3>流量与认证</h3><div id="c4"></div></div>
+  <div class="card"><h3>令牌</h3><div id="c4"></div></div>
 </section>
 
 <!-- 3. 按钮 -->
 <section class="actions">
-  <button id="bMode" type="button">切换出口</button><button id="bRot" title="更改 Clash 策略组会影响同组应用" type="button">换节点</button>
-  <button id="bCool" type="button">清空统计</button>
+  <button id="bRot" type="button">换节点</button>
+  <button id="bCool" type="button">清冷却</button>
   <button id="bTest" type="button">自测</button>
   <span class="msg" id="actMsg"></span>
 </section>
@@ -123,7 +122,13 @@ tbody tr:hover td{background:#121b25}
 (function () {
   'use strict';
 
-  var BASE = location.origin;
+  /* ===== 接口基址：页面由内核管理口(28318)提供时用同源；file:// 等场景直连本机端口 ===== */
+  var BASE = (function () {
+    var h = location.hostname, p = location.port;
+    if ((h === '127.0.0.1' || h === 'localhost') && p === '28318') return location.origin;
+    return 'http://127.0.0.1:28318';
+  })();
+
   var STALE_MS = 90000;    // 90 秒无 HDT 请求即视为“未生效”
   var TICK_MS  = 1500;     // 刷新间隔
   var GET_TO   = 1500;     // 单次 GET 超时
@@ -223,15 +228,94 @@ tbody tr:hover td{background:#121b25}
     return box;
   }
 
-  function decide(){
-    const s=S.status;
-    if (!s) return {cls:'s-off',txt:S.err?'内核未运行':'正在连接',sub:'每 1.5 秒自动刷新'};
-    const failed=s.failedAt && s.failedAt>s.last && Date.now()-s.failedAt<90000;
-    const live=s.active || (s.last && Date.now()-s.last<90000);
-    return {cls:failed?'s-deg':live?'s-on':'s-idle',txt:failed?'连接失败':live?'隧道已连接':'等待连接',
-      sub:failed?'检查网络或切换出口':live?'已建立 HSReplay 连接 · 不代表账号授权':'请检查 HDT 代理设置，或点击自测',
-      meta:'运行 '+fmtUp(s.uptime)+' · v2.0.0'};
+  /* ===== 三个状态的判定（核心逻辑）=====
+    规则①“生效中”：/status 取到了 → 最近 90 秒内有 HDT 请求(lastHdtRequestAt)
+                    且 Clash 可达(clash.reachable)且没有冷却(throttled/throttleUntil/出口池 ready)
+    规则②“降级”  ：有请求、内核可达，但 throttled 为真 / throttleUntil 未到期 / 出口池无 ready 出口
+                    → 显示冷却倒计时
+    规则③“未生效”：fetch /status 失败（内核未运行）、或 lastHdtRequestAt 超过 90 秒（或为空）、
+                    或 clash.enabled 且 clash.reachable === false（内核不可达）
+  */
+  function decide() {
+    var s = S.status, now = clientNow();
+
+    /* 规则③-1：接口拿不到 → 内核未运行（页面不白屏，继续重试） */
+    if (S.err || !s) {
+      var why = S.err ? ('无法连接内核：' + (S.err.message || '网络错误')) : '等待首次响应…';
+      return {
+        cls: 's-off', txt: '内核未运行',
+        sub: why + ' · 每 ' + (TICK_MS / 1000) + ' 秒自动重试（用 file:// 打开时可能被跨域策略拦截，请访问 http://127.0.0.1:28318/ ）',
+        meta: '内核 ' + BASE
+      };
+    }
+
+    var last = toMs(s.lastHdtRequestAt);
+    var hdtAge = (last == null) ? null : (now - last);
+    var stale = (hdtAge == null) || (hdtAge > STALE_MS);          // 90 秒无 HDT 请求
+    var cl = s.clash || {};
+    var clashDown = (cl.reachable === false);                      // 内核不可达
+
+    var pool = Array.isArray(s.egressPool) ? s.egressPool : [];
+    var readyN = 0, coolMin = null;
+    for (var i = 0; i < pool.length; i++) {
+      var p = pool[i];
+      if (!p) continue;
+      if (p.ready === true) { readyN++; continue; }
+      var u = toMs(p.coolUntil);
+      if (u != null && (coolMin == null || u < coolMin)) coolMin = u;
+    }
+    var thU = toMs(s.throttleUntil);
+    var throttleActive = (s.throttled === true) && (thU == null || thU > now);
+    var noReady = (pool.length > 0 && readyN === 0);
+    var cooling = throttleActive || noReady;
+    var coolUntil = throttleActive ? thU : (noReady ? coolMin : null);
+
+    var meta = '端口 ' + (num(s.port) == null ? '—' : s.port) +
+               ' · 出口 ' + (s.egress || '—') +
+               ' · 运行 ' + fmtUp(s.uptimeSec) +
+               ' · 更新 ' + fmtClock(now);
+
+    /* 规则③-2/3：超过 90 秒没有 HDT 请求，或 Clash 内核不可达 → 未生效 */
+    if (stale || clashDown) {
+      // 待命：HDT 还连着代理（10 分钟内有过连接），只是没在对局里 → 不是故障
+      var connT = toMs(s.lastHdtConnectAt);
+      var hdtOnline = (s.hdtProcess === true) || (connT != null && (now - connT) < 600000);
+      if (stale && !clashDown && hdtOnline) {
+        return {
+          cls: 's-idle', txt: '待命',
+          sub: 'HDT 在线（最近连接 ' + fmtRel(connT) + '），还没有对局请求 · Clash ' +
+               (cl.reachable ? '已连上 ' + (cl.node || '') : '未连上'),
+          meta: meta
+        };
+      }
+      var rs = [];
+      if (stale) rs.push(last == null ? 'HDT 还没连上代理' : ('已 ' + fmtDur(hdtAge) + ' 无 HDT 请求'));
+      if (clashDown) rs.push('Clash 内核不可达（' + (cl.api || '—') + '）');
+      return { cls: 's-off', txt: '未生效', sub: rs.join(' · '), meta: meta };
+    }
+
+    /* 规则②：有冷却 → 降级，显示冷却倒计时 */
+    if (cooling) {
+      var sub;
+      if (throttleActive) {
+        sub = '数据面限流中' + (coolUntil != null ? (' · 还剩 ' + fmtDur(coolUntil - now) + '（' + fmtClock(coolUntil) + '）') : ' · 解冻时间未知');
+      } else {
+        sub = '出口池无可用出口（' + readyN + '/' + pool.length + '）' +
+              (coolUntil != null ? (' · 最近解冻 ' + fmtDur(coolUntil - now) + '（' + fmtClock(coolUntil) + '）') : '');
+      }
+      return { cls: 's-deg', txt: '降级', sub: sub + ' · 当前出口 ' + (s.egress || '—'), meta: meta };
+    }
+
+    /* 规则①：生效中 */
+    return {
+      cls: 's-on', txt: '生效中',
+      sub: '最近 HDT 请求 ' + fmtRel(last) + ' · 出口 ' + (s.egress || '—') +
+           ' · 缓存 ' + (num(s.cache) == null ? '—' : s.cache) + ' 条',
+      meta: meta
+    };
   }
+
+  /* ===== 顶部状态条渲染 ===== */
   function renderBar() {
     var r = decide();
     var bar = $('bar');
@@ -244,30 +328,79 @@ tbody tr:hover td{background:#121b25}
   }
 
   /* ===== 四张卡片 ===== */
-  function renderCards(){
-    const s=S.status||{}, cards=['c1','c2','c3','c4'].map($);
-    cards.forEach(clear);
-    const [a,b,c,d]=cards;
-    kv(a,'HDT 进程',s.hdt==null?'未知':s.hdt?'运行中':'未检测到');
-    kv(a,'代理端口',s.port);
-    kv(a,'最近连接',s.last?fmtRel(s.last):'—');
-    kv(a,'当前隧道',s.active);
-    kv(b,'本机 HTTP 端口',s.clashPort);
-    kv(b,'端口状态',!S.status?'—':s.reachable?'可连接':'未连接',s.reachable?'g':'d');
-    kv(b,'控制接口',s.group?'已配置':'未配置');
-    kv(b,'节点切换次数',s.rotations);
-    kv(c,'当前出口',s.route);
-    kv(c,'上次自测',s.probe||'尚未测试');
-    kv(c,'建立成功',s.ok);
-    kv(c,'连接失败',s.fail);
-    kv(d,'上传',size(s.sent));
-    kv(d,'下载',size(s.received));
-    kv(d,'TLS','端到端加密');
-    kv(d,'登录与令牌','客户端管理');
-    $('bRot').disabled=!s.group;
-    $('bMode').textContent=s.route==='直连'?'使用 Clash':'切回直连';
+  function renderCards() {
+    var s = S.status || {}, st = s.stats || {};
+
+    /* 卡片1：HDT 连接 */
+    var c1 = $('c1'); clear(c1);
+    var hasReq = toMs(s.lastHdtRequestAt) != null;
+    kv(c1, 'Tier7 请求', hasReq ? fmtRel(s.lastHdtRequestAt) : '未进对局', hasReq ? ageCls(s.lastHdtRequestAt) : 'd',
+       hasReq ? new Date(toMs(s.lastHdtRequestAt)).toLocaleString() : '进酒馆对局（英雄选择）后才会发请求');
+    var connT2 = toMs(s.lastHdtConnectAt);
+    kv(c1, 'HDT 最近连接', connT2 == null ? '—' : fmtRel(connT2), connT2 == null ? 'd' : '',
+       connT2 == null ? 'HDT 还没连过中转站' : new Date(connT2).toLocaleString());
+    kv(c1, '总请求数', num(st.requests) == null ? '—' : st.requests);
+    kv(c1, '缓存 命中/旧/未命中',
+       (num(st.cache_hit) == null && num(st.cache_stale) == null && num(st.cache_miss) == null)
+         ? '—' : (num(st.cache_hit) || 0) + ' / ' + (num(st.cache_stale) || 0) + ' / ' + (num(st.cache_miss) || 0),
+       '', '命中 / 旧数据 / 未命中');
+
+    /* 卡片2：Clash */
+    var c2 = $('c2'); clear(c2);
+    var cl = s.clash || {};
+    var reachTxt = cl.reachable === true ? '可达' : (cl.reachable === false ? '不可达' : '未知');
+    var reachCls = cl.reachable === true ? 'g' : (cl.reachable === false ? 'r' : 'd');
+    kv(c2, '可达性', dotText(reachTxt, reachCls), '', cl.err || '');
+    kv(c2, '当前节点', cl.node || '—', '', cl.group ? ('分组：' + cl.group) : '');
+    kv(c2, '节点总数', num(cl.nodes) == null ? '—' : cl.nodes + ' 个');
+    kv(c2, '已切换', num(cl.rotations) == null ? '—' : cl.rotations + ' 次');
+    kv(c2, '最近切换', fmtRel(cl.lastRotationAt));
+
+    /* 卡片3：出口池 */
+    var c3 = $('c3'); clear(c3);
+    var pool = Array.isArray(s.egressPool) ? s.egressPool : [];
+    if (!pool.length) {
+      kv(c3, '状态', '暂无出口数据', 'd');
+    } else {
+      var now = clientNow(), readyN = 0;
+      for (var i = 0; i < pool.length; i++) if (pool[i] && pool[i].ready === true) readyN++;
+      kv(c3, '可用', readyN + ' / ' + pool.length, readyN > 0 ? 'g' : 'r');
+      for (var j = 0; j < pool.length; j++) {
+        var p = pool[j] || {};
+        var row = el('div', 'prow' + (p.id && p.id === s.egress ? ' on' : ''));
+        var idEl = el('span', 'id', (p.id == null ? '?' : p.id));
+        idEl.title = String(p.id == null ? '' : p.id);
+        row.appendChild(idEl);
+
+        var u = toMs(p.coolUntil), pst, pcls;
+        if (p.ready === true) { pst = '就绪'; pcls = 'g'; }
+        else if (u != null && u > now) { pst = '冷却 ' + fmtDur(u - now); pcls = 'y'; }
+        else { pst = '未就绪'; pcls = 'r'; }
+        row.appendChild(el('span', 'pst ' + pcls, pst));
+
+        var cnt = el('span', 'cnt', 'ok ' + (num(p.ok) || 0) + ' / fail ' + (num(p.fail) || 0));
+        cnt.title = '成功 / 失败';
+        row.appendChild(cnt);
+        c3.appendChild(row);
+      }
+    }
+
+    /* 卡片4：令牌 */
+    var c4 = $('c4'); clear(c4);
+    var tk = s.token || {};
+    var alive = tk.alive === true ? true : (tk.alive === false ? false : null);
+    var tkTxt = alive === true ? '有效' : (alive === false ? '失效' : '无令牌');
+    var tkCls = alive === true ? 'g' : 'r';
+    kv(c4, '状态', dotText(tkTxt, tkCls), '', tk.identity ? '' : '');
+    var expMs = toMs(tk.exp);
+    if (expMs == null) expMs = toMs(tk.expires);
+    var now2 = clientNow();
+    if (expMs == null) kv(c4, '到期', '—', 'd');
+    else if (expMs <= now2) kv(c4, '到期', '已过期', 'r', new Date(expMs).toLocaleString());
+    else kv(c4, '到期', '剩 ' + fmtDur(expMs - now2), expMs - now2 < 600000 ? 'y' : 'g', new Date(expMs).toLocaleString());
+    var idv = kv(c4, '身份', tk.identity || '—');
+    idv.title = tk.identity || '';
   }
-  function size(n){return n==null?'—':n<1024?n+' B':n<1048576?(n/1024).toFixed(1)+' KB':(n/1048576).toFixed(2)+' MB'}
 
   /* ===== 事件流水（最近 20 条，新的在上）===== */
   var KIND = {
@@ -428,13 +561,18 @@ tbody tr:hover td{background:#121b25}
         setTimeout(refresh, 400);
       }, function (e) {
         if (timer) clearTimeout(timer);
-        done('bad', label+' 失败，请检查服务状态');
+        /* 跨域读不到响应时，用 no-cors 再发一次，至少让动作生效 */
+        fetch(BASE + path, { method: 'POST', mode: 'no-cors' }).then(function () {
+          done('warn', label + ' 已发送（响应被跨域策略拦截，无法读取结果）');
+          setTimeout(refresh, 600);
+        }, function (e2) {
+          done('bad', label + ' 失败：' + ((e2 && e2.message) || (e && e.message) || '网络错误'));
+        });
       });
   }
 
-  $('bRot').addEventListener('click', function () { if(confirm('切换 Clash 策略组节点会影响使用该组的其他应用，继续吗？')) post('/rotate', '换节点', this); });
-  document.getElementById("bMode").onclick=function(){post('/mode','切换出口',this)};
-  document.getElementById("bCool").onclick=function(){post('/clear','清空统计',this)};
+  $('bRot').addEventListener('click', function () { post('/rotate', '换节点', this); });
+  $('bCool').addEventListener('click', function () { post('/clear-cool', '清冷却', this); });
   $('bTest').addEventListener('click', function () { post('/selftest', '自测', this); });
 
   /* ===== 定时刷新 + 可见性 ===== */
@@ -447,4 +585,3 @@ tbody tr:hover td{background:#121b25}
 </script>
 </body>
 </html>
-

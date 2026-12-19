@@ -1,0 +1,25 @@
+{
+  "version": 1,
+  "proxyPort": 28317,
+  "egress": "direct,7897",
+  "node": {
+    "version": "22.14.0",
+    "download": true,
+    "mirrors": [
+      "https://npmmirror.com/mirrors/node/v{0}/node-v{0}-win-x64.zip",
+      "https://registry.npmmirror.com/-/binary/node/v{0}/node-v{0}-win-x64.zip",
+      "https://nodejs.org/dist/v{0}/node-v{0}-win-x64.zip"
+    ]
+  },
+  "cert": {
+    "dns": ["hsreplay.net", "www.hsreplay.net", "api.hsreplay.net"],
+    "years": 10,
+    "trust": true
+  },
+  "clash": {
+    "groups_ignore": ["GLOBAL", "流量", "到期", "重置", "DIRECT", "REJECT", "COMPATIBLE"]
+  },
+  "hdt": {
+    "autoPatch": true
+  }
+}
